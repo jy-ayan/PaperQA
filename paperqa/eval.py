@@ -226,8 +226,26 @@ class EvalRunner:
             chunks = [int(x) for x in CHUNK_RE.findall(args)]
             combos: list[tuple[int | None, int | None, bool]] = []
             if chunks:
+                # Pair multi-page citation markers by position. A previous
+                # implementation reused the first page for every chunk, so a
+                # valid marker such as "第1页/片段0；第2页/片段1" was reported as
+                # invalid for its second chunk.
+                if len(pages) == len(chunks):
+                    page_by_chunk = dict(zip(chunks, pages))
+                elif len(pages) == 1:
+                    page_by_chunk = {ch: pages[0] for ch in chunks}
+                else:
+                    page_by_chunk = {}
+                    for index, ch in enumerate(chunks):
+                        hit = hits_by_chunk.get(ch)
+                        if hit is not None and hit["page"] in pages:
+                            page_by_chunk[ch] = hit["page"]
+                        elif index < len(pages):
+                            page_by_chunk[ch] = pages[index]
+                        elif pages:
+                            page_by_chunk[ch] = pages[0]
                 for ch in chunks:
-                    pg = pages[0] if pages else None
+                    pg = page_by_chunk.get(ch)
                     h = hits_by_chunk.get(ch)
                     valid = h is not None and (pg is None or h["page"] == pg)
                     combos.append((pg, ch, valid))

@@ -30,6 +30,13 @@ def write_result(folder, filename, rows, testset="same-set"):
     return path
 
 
+def write_ranking(folder, filename, qid="q1"):
+    path = Path(folder) / filename
+    rows = [{"qid": qid, "hits": [{"id": 0, "page": 1}, {"id": 1, "page": 2}]}]
+    path.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+    return path
+
+
 class Task8AnalysisTests(unittest.TestCase):
     def test_ablation_deltas_are_computed_from_per_question_rows(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -55,6 +62,21 @@ class Task8AnalysisTests(unittest.TestCase):
             ablated = load_condition("off", write_result(folder, "off.json", [result("q2")]))
             with self.assertRaisesRegex(ValueError, "qid mismatch"):
                 analyze_conditions([baseline, ablated], "full")
+
+    def test_ranking_log_corrects_historical_grouped_page_chunk_false_positive(self):
+        with tempfile.TemporaryDirectory() as folder:
+            citations = [
+                {"raw": "第1页 / 片段0；第2页 / 片段1", "page": 1, "chunk_id": 0, "valid": True, "supported": True},
+                {"raw": "第1页 / 片段0；第2页 / 片段1", "page": 1, "chunk_id": 1, "valid": False, "supported": True},
+            ]
+            rows = [result("q1", citations=citations)]
+            ranking = write_ranking(folder, "ranking.jsonl")
+            baseline = load_condition("full", write_result(folder, "full.json", rows), ranking)
+            ablated = load_condition("off", write_result(folder, "off.json", rows), ranking)
+            analysis = analyze_conditions([baseline, ablated], "full")
+            self.assertEqual(baseline.metrics["citation_valid_rate"], 1.0)
+            self.assertEqual(analysis["attribution"]["full"]["citation_invalid_questions"], 0)
+            self.assertEqual(analysis["conditions"][0]["citation_validity_source"], "ranking log audit")
 
     def test_attribution_separates_retrieval_generation_citation_and_eval_errors(self):
         with tempfile.TemporaryDirectory() as folder:

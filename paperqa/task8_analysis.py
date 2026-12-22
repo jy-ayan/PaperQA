@@ -10,6 +10,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+import re
 import xml.sax.saxutils
 from collections import Counter
 from dataclasses import dataclass
@@ -28,6 +29,8 @@ METRIC_FIELDS = (
 )
 
 VERDICT_SCORE = {"wrong": 0, "partial": 1, "correct": 2}
+PAGE_MARKER_RE = re.compile(r"第?\s*(\d+)\s*页")
+CHUNK_MARKER_RE = re.compile(r"片段\s*(\d+)")
 
 
 @dataclass(frozen=True)
@@ -37,13 +40,49 @@ class Condition:
     testset: str
     records: dict[str, dict[str, Any]]
     metrics: dict[str, float | None]
+    ranking_pages: dict[str, dict[int, int] | None] | None = None
 
 
 def _mean(values: list[float]) -> float | None:
     return sum(values) / len(values) if values else None
 
 
-def _record_citation_rates(record: dict[str, Any]) -> tuple[float | None, float | None]:
+def _effective_citation_valid(
+    citation: dict[str, Any], ranking_pages: dict[int, int] | None
+) -> bool | None:
+    if ranking_pages is None:
+        recorded = citation.get("valid")
+        return recorded if isinstance(recorded, bool) else None
+
+    raw = str(citation.get("raw", ""))
+    pages = [int(value) for value in PAGE_MARKER_RE.findall(raw)]
+    chunks = [int(value) for value in CHUNK_MARKER_RE.findall(raw)]
+    chunk_id = citation.get("chunk_id")
+    if chunk_id is not None:
+        if chunk_id not in ranking_pages:
+            return False
+        retrieved_page = ranking_pages[chunk_id]
+        if pages and chunks and chunk_id in chunks:
+            index = chunks.index(chunk_id)
+            if len(pages) == len(chunks):
+                return retrieved_page == pages[index]
+            if len(pages) == 1:
+                return retrieved_page == pages[0]
+            if index < len(pages):
+                return retrieved_page == pages[index]
+        page = citation.get("page")
+        if page is not None:
+            return retrieved_page == page
+        return not pages or retrieved_page in pages
+
+    page = citation.get("page")
+    cited_pages = pages or ([page] if page is not None else [])
+    return any(cited_page in ranking_pages.values() for cited_page in cited_pages)
+
+
+def _record_citation_rates(
+    record: dict[str, Any], ranking_pages: dict[int, int] | None = None
+) -> tuple[float | None, float | None]:
     citations = record.get("citations") or []
     if not isinstance(citations, list):
         raise ValueError(f"{record.get('qid', '<unknown>')}: citations must be a list")
@@ -54,7 +93,7 @@ def _record_citation_rates(record: dict[str, Any]) -> tuple[float | None, float 
         if not isinstance(citation, dict):
             raise ValueError(f"{record.get('qid', '<unknown>')}: citation entry must be an object")
 
-    valid_rate = sum(citation.get("valid") is True for citation in citations) / len(citations)
+    valid_rate = sum(_effective_citation_valid(citation, ranking_pages) for citation in citations) / len(citations)
     judged = [citation for citation in citations if citation.get("supported") is not None]
     support_rate = (
         sum(citation.get("supported") is True for citation in judged) / len(judged)
@@ -64,7 +103,10 @@ def _record_citation_rates(record: dict[str, Any]) -> tuple[float | None, float 
     return valid_rate, support_rate
 
 
-def _metrics(records: dict[str, dict[str, Any]]) -> dict[str, float | None]:
+def _metrics(
+    records: dict[str, dict[str, Any]],
+    rankings: dict[str, dict[int, int] | None] | None = None,
+) -> dict[str, float | None]:
     rows = list(records.values())
     total = len(rows)
     applicable_recall = [row["recall_hit"] for row in rows if row.get("recall_hit") is not None]
@@ -72,8 +114,8 @@ def _metrics(records: dict[str, dict[str, Any]]) -> dict[str, float | None]:
     support_rates: list[float] = []
     inference_rates: list[float] = []
 
-    for row in rows:
-        valid_rate, support_rate = _record_citation_rates(row)
+    for qid, row in records.items():
+        valid_rate, support_rate = _record_citation_rates(row, (rankings or {}).get(qid))
         if valid_rate is not None:
             valid_rates.append(valid_rate)
         if support_rate is not None:
@@ -98,7 +140,9 @@ def _metrics(records: dict[str, dict[str, Any]]) -> dict[str, float | None]:
     }
 
 
-def load_condition(name: str, path: str | Path) -> Condition:
+def load_condition(
+    name: str, path: str | Path, ranking_path: str | Path | None = None
+) -> Condition:
     """Load and validate one raw evaluation result JSON file."""
     source = Path(path)
     try:
@@ -131,26 +175,66 @@ def load_condition(name: str, path: str | Path) -> Condition:
         raise ValueError(
             f"{source}: summary.total={summary['total']} but found {len(records)} result rows"
         )
-    return Condition(name, source, testset, records, _metrics(records))
+    ranking_pages: dict[str, dict[int, int] | None] | None = None
+    if ranking_path is not None:
+        ranking_source = Path(ranking_path)
+        try:
+            ranking_lines = ranking_source.read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            raise ValueError(f"cannot read ranking log {ranking_source}: {exc}") from exc
+        ranking_pages = {}
+        for index, line in enumerate(ranking_lines, 1):
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"{ranking_source}:{index}: invalid JSON: {exc}") from exc
+            qid = item.get("qid") if isinstance(item, dict) else None
+            hits = item.get("hits") if isinstance(item, dict) else None
+            if not isinstance(qid, str):
+                raise ValueError(f"{ranking_source}:{index}: expected a qid field")
+            if qid in ranking_pages:
+                raise ValueError(f"{ranking_source}: duplicate qid {qid!r}")
+            if not isinstance(hits, list):
+                if isinstance(item.get("retrieved_pages"), list):
+                    ranking_pages[qid] = None
+                    continue
+                raise ValueError(f"{ranking_source}:{index}: expected hits or retrieved_pages")
+            pages_by_chunk: dict[int, int] = {}
+            for hit in hits:
+                if not isinstance(hit, dict) or not isinstance(hit.get("id"), int) or not isinstance(hit.get("page"), int):
+                    raise ValueError(f"{ranking_source}:{index}: each hit needs integer id and page fields")
+                chunk_id, page = hit["id"], hit["page"]
+                if chunk_id in pages_by_chunk and pages_by_chunk[chunk_id] != page:
+                    raise ValueError(f"{ranking_source}:{index}: chunk {chunk_id} maps to multiple pages")
+                pages_by_chunk[chunk_id] = page
+            ranking_pages[qid] = pages_by_chunk
+        if set(ranking_pages) != set(records):
+            raise ValueError(f"{ranking_source}: qid set must match the evaluation result file")
+
+    return Condition(name, source, testset, records, _metrics(records, ranking_pages), ranking_pages)
 
 
-def _citation_issue(record: dict[str, Any]) -> tuple[bool, bool]:
+def _citation_issue(
+    record: dict[str, Any], ranking_pages: dict[int, int] | None = None
+) -> tuple[bool, bool]:
     invalid = False
     unsupported = False
     for citation in record.get("citations") or []:
-        invalid = invalid or citation.get("valid") is False
+        invalid = invalid or _effective_citation_valid(citation, ranking_pages) is False
         unsupported = unsupported or citation.get("supported") is False
     return invalid, unsupported
 
 
-def _primary_issue(record: dict[str, Any]) -> str | None:
+def _primary_issue(record: dict[str, Any], ranking_pages: dict[int, int] | None = None) -> str | None:
     verdict = record.get("verdict")
     if verdict in {"partial", "wrong"}:
         if record.get("fault_layer") == "retrieval" or record.get("recall_hit") is False:
             return "retrieval"
         return "generation"
     if verdict == "correct":
-        invalid, unsupported = _citation_issue(record)
+        invalid, unsupported = _citation_issue(record, ranking_pages)
         if invalid or unsupported:
             return "citation"
     return None
@@ -170,8 +254,8 @@ def _paired_change(baseline: Condition, condition: Condition, metric: str) -> di
             if a is not None and b is not None:
                 a, b = int(a), int(b)
         else:
-            a_valid, a_support = _record_citation_rates(left)
-            b_valid, b_support = _record_citation_rates(right)
+            a_valid, a_support = _record_citation_rates(left, baseline.ranking_pages.get(qid) if baseline.ranking_pages else None)
+            b_valid, b_support = _record_citation_rates(right, condition.ranking_pages.get(qid) if condition.ranking_pages else None)
             if metric == "citation_valid_rate":
                 a, b = a_valid, b_valid
             elif metric == "citation_support_rate":
@@ -234,6 +318,15 @@ def analyze_conditions(conditions: Iterable[Condition], baseline_name: str) -> d
         comparisons.append({
             "name": condition.name,
             "path": str(condition.path),
+            "citation_validity_source": (
+                "recorded evaluator status"
+                if condition.ranking_pages is None
+                else (
+                    "mixed ranking audit and recorded status"
+                    if any(value is None for value in condition.ranking_pages.values())
+                    else "ranking log audit"
+                )
+            ),
             "metrics": condition.metrics,
             "delta_vs_baseline": deltas,
             "paired_changes": {
@@ -252,8 +345,9 @@ def analyze_conditions(conditions: Iterable[Condition], baseline_name: str) -> d
         for qid, record in condition.records.items():
             if record.get("verdict") == "error":
                 eval_error_count += 1
-            issue = _primary_issue(record)
-            invalid, unsupported = _citation_issue(record)
+            ranking_pages = condition.ranking_pages.get(qid) if condition.ranking_pages is not None else None
+            issue = _primary_issue(record, ranking_pages)
+            invalid, unsupported = _citation_issue(record, ranking_pages)
             citation_invalid_count += invalid
             citation_unsupported_count += unsupported
             if issue is None:
@@ -293,6 +387,15 @@ def analyze_conditions(conditions: Iterable[Condition], baseline_name: str) -> d
             "A single evaluation run on a small test set is an engineering observation, not a significance test.",
             "LLM-judge results may be biased when the judge and answer generator share a model family.",
             "Citation support and answer verdict are separate signals and may disagree.",
+            *(
+                ["Without ranking JSONL, citation validity uses the evaluator's recorded status. Historical evaluator versions could mispair grouped page and chunk markers."]
+                if any(
+                    condition.ranking_pages is None
+                    or any(value is None for value in condition.ranking_pages.values())
+                    for condition in conditions
+                )
+                else []
+            ),
         ],
     }
 
@@ -318,14 +421,15 @@ def render_markdown(analysis: dict[str, Any]) -> str:
         "",
         "All conditions were checked for identical test-set name, question IDs, question text, and question types.",
         "Metric deltas are condition minus baseline. Positive values indicate an increase in the metric.",
+        "Citation validity is rechecked against ranking logs where they were supplied.",
         "",
         "## Ablation comparison",
         "",
-        "| Condition | " + " | ".join(metric_labels.values()) + " |",
-        "|---|" + "---:|" * len(metric_labels),
+        "| Condition | Citation audit | " + " | ".join(metric_labels.values()) + " |",
+        "|---|---|" + "---:|" * len(metric_labels),
     ]
     for condition in analysis["conditions"]:
-        cells = [condition["name"]]
+        cells = [condition["name"], condition["citation_validity_source"]]
         for metric in metric_labels:
             value = condition["metrics"][metric]
             delta = condition["delta_vs_baseline"][metric]

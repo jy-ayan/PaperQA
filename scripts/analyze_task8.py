@@ -32,11 +32,25 @@ def main() -> int:
         "--condition", action="append", type=_condition_argument, required=True,
         metavar="NAME=PATH", help="evaluation JSON file, repeated once per condition",
     )
+    parser.add_argument(
+        "--ranking", action="append", type=_condition_argument, default=[],
+        metavar="NAME=PATH", help="optional per-condition ranking JSONL for citation-pair audit",
+    )
     parser.add_argument("--output-dir", default="eval/task8_analysis", help="directory for Markdown, JSON, and CSV output")
     args = parser.parse_args()
 
     try:
-        conditions = [load_condition(name, path) for name, path in args.condition]
+        ranking_paths = dict(args.ranking)
+        if len(ranking_paths) != len(args.ranking):
+            parser.error("each condition may have at most one --ranking path")
+        condition_names = {name for name, _ in args.condition}
+        unknown_rankings = sorted(set(ranking_paths) - condition_names)
+        if unknown_rankings:
+            parser.error(f"ranking supplied for unknown conditions: {', '.join(unknown_rankings)}")
+        conditions = [
+            load_condition(name, path, ranking_paths.get(name))
+            for name, path in args.condition
+        ]
         analysis = analyze_conditions(conditions, args.baseline)
         outputs = write_analysis(analysis, args.output_dir)
     except ValueError as exc:

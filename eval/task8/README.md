@@ -17,6 +17,9 @@ python scripts/analyze_task8.py `
   --condition full=eval/reports/full/results_task7.json `
   --condition no-rewrite=eval/reports/no_rewrite/results_task7.json `
   --condition no-intent=eval/reports/no_intent/results_task7.json `
+  --ranking full=eval/reports/full/ranking_task7.jsonl `
+  --ranking no-rewrite=eval/reports/no_rewrite/ranking_task7.jsonl `
+  --ranking no-intent=eval/reports/no_intent/ranking_task7.jsonl `
   --output-dir eval/task8_analysis
 ```
 
@@ -37,6 +40,9 @@ The output directory receives `task8_analysis.md`, `task8_analysis.json`,
 - Invalid citations and unsupported citations are also counted separately.
   Citation support marked `null` is unjudged and is not treated as a failure.
   Evaluation rows with verdict `error` are reported separately.
+- Ranking logs let the analyzer verify each page/chunk pair in a grouped
+  citation marker. If logs are omitted, it uses the validity status recorded
+  by the evaluator and states that limitation in the report.
 - If a condition has no partial or wrong answers, the report says that no
   answer-level error samples were observed. Citation risks can still be
   present.
