@@ -203,6 +203,36 @@ def _persist() -> None:
         )
 
 
+def _render_citation_cards(hits: list[dict], answer: str, key_prefix: str, expanded: bool = False) -> None:
+    """增强版引用卡片：显示来源文件与页码、正文引用核验状态、定位原文页、一键复制引用文本。"""
+    report = Pipeline.parse_and_verify_citations(answer, hits)
+    cards = Pipeline.build_citation_cards(hits, answer)
+    total, valid = report.get("total", 0), report.get("valid_count", 0)
+    summary = f"（正文标注 {total} 条，有效核验 {valid}/{total} 条）" if total else ""
+    with st.expander(f"📎 引用来源{summary} · 点击 📍 定位原文", expanded=expanded):
+        for si, card in enumerate(cards):
+            badge = "✅ 正文已引用" if card["cited"] else "📎 备选证据"
+            file_info = f" · 文件 `{card['filename']}`" if card.get("filename") else ""
+            cc1, cc2 = st.columns([5, 1])
+            cc1.markdown(
+                f"{badge} **[《{card['title'] or '当前论文'}》 第{card['page']}页 / 片段{card['chunk_id']}]**{file_info}"
+            )
+            cc1.caption(card["snippet"])
+            if cc2.button("📍 定位", key=f"{key_prefix}::loc::{si}", help="在右侧定位到原文页码"):
+                st.session_state.preview = {
+                    "paper_id": card["paper_id"],
+                    "page": card["page"],
+                    "title": card["title"],
+                }
+                st.rerun()
+            if st.toggle("📋 复制引用 / 查看完整片段", key=f"{key_prefix}::copy::{si}", value=False):
+                st.caption("点击右上角图标即可一键复制标准引用文本：")
+                st.code(card["copy_text"], language=None)
+                if len(card["text"]) > 260:
+                    st.caption("完整原文片段：")
+                    st.text(card["text"])
+
+
 # ---------------- 侧边栏：论文库管理 ----------------
 with st.sidebar:
     st.title("📚 PaperQA")
@@ -461,14 +491,7 @@ with chat_col:
                 st.caption("🧭 已按分析模式作答（允许有据推断）" if msg["intent"] == "analytical" else "📎 提取模式 · 严格摘抄")
             st.markdown(msg["content"])
             if msg.get("sources"):
-                with st.expander("📎 引用来源（点击 📍 在右侧预览原文）"):
-                    for si, c in enumerate(msg["sources"]):
-                        cc1, cc2 = st.columns([5, 1])
-                        cc1.markdown(f"**[《{c['title']}》 第{c['page']}页 / 片段{c['chunk_id']}]**")
-                        cc1.text(c["text"][:300])
-                        if cc2.button("📍", key=f"loc::{mi}::{si}", help="定位到原文"):
-                            st.session_state.preview = {"paper_id": c["paper_id"], "page": c["page"], "title": c["title"]}
-                            st.rerun()
+                _render_citation_cards(msg["sources"], msg.get("content", ""), key_prefix=f"hist::{mi}", expanded=False)
 
     # 空状态欢迎 + 示例问题
     if not st.session_state.messages:
@@ -617,112 +640,44 @@ if prompt:
     with chat_col.chat_message("user", avatar="🧑‍🎓"):
         st.markdown(prompt)
 
-    if compare_active:
-        # ⚖️ 界面改进⑤-1：对比问答 —— 同一问题分别对两篇论文检索作答，左右并排
-        with chat_col.chat_message("assistant", avatar="🤖"):
-            st.caption("⚖️ 对比问答模式 · 同一问题分别在上方所选两篇论文中作答")
-            col_a, col_b = st.columns(2)
-            compare_results = []
-            for ci, (ccol, pid) in enumerate(zip((col_a, col_b), compare_ids)):
-                p_title = compare_titles.get(pid, pid)
-                with ccol:
-                    st.markdown(f"**📄 《{p_title}》**")
-                    content, hits, intent, reasoning = None, [], "extractive", ""
-                    try:
-                        retrieved = pipeline.retrieve(prompt, top_k=4, paper_id=pid)
-                        hits, intent = retrieved.hits, retrieved.intent
-                        st.caption("🧭 已按分析模式作答（允许有据推断）" if intent == "analytical" else "📎 提取模式 · 严格摘抄")
-                        status = st.status("💭 思考中…", expanded=True)
-                        with status:
-                            reasoning_ph = st.empty()
-                            reasoning_ph.caption("连接模型中…")
-                        answer_ph = st.empty()
-                        t0 = time.time()
-                        rendered_len = 0
-                        for kind, delta in pipeline.answer_stream(prompt, hits, intent=intent):
-                            if kind == "reasoning":
-                                reasoning += delta
-                                if len(reasoning) - rendered_len >= 24:
-                                    reasoning_ph.markdown(reasoning)
-                                    rendered_len = len(reasoning)
-                            else:
-                                if content is None:
-                                    reasoning_ph.markdown(reasoning)
-                                    secs = max(1, round(time.time() - t0))
-                                    status.update(label=f"💭 已深度思考 {secs} 秒", state="complete", expanded=False)
-                                content = (content or "") + delta
-                                answer_ph.markdown(content)
-                        if content is None:
-                            status.update(label="💭 模型未返回内容", state="complete", expanded=True)
-                    except Exception as e:
-                        st.error(f"调用失败：{type(e).__name__}: {str(e)[:300]}")
-                    if content:
-                        answer_ph.markdown(content)
-                        with st.expander("📎 引用来源（点击 📍 在右侧预览原文）", expanded=True):
-                            for si, c in enumerate(hits):
-                                cc1, cc2 = st.columns([5, 1])
-                                cc1.markdown(f"**[《{c['title']}》 第{c['page']}页 / 片段{c['chunk_id']}]**")
-                                cc1.text(c["text"][:300])
-                                if cc2.button("📍", key=f"loccmp::{ci}::{si}", help="定位到原文"):
-                                    st.session_state.preview = {"paper_id": c["paper_id"], "page": c["page"], "title": c["title"]}
-                                    st.rerun()
-                        compare_results.append({
-                            "paper_id": pid, "title": p_title, "content": content,
-                            "sources": hits, "reasoning": reasoning or None, "intent": intent,
-                        })
-            if compare_results:
-                st.session_state.messages.append(
-                    {"role": "assistant", "content": "", "compare": compare_results}
-                )
-                _persist()
-                st.rerun()
-    else:
-        hits, full, reasoning, intent = None, None, "", "extractive"
-        with chat_col.chat_message("assistant", avatar="🤖"):
-            try:
-                retrieved = pipeline.retrieve(prompt, top_k=4, paper_id=scope)
-                hits, intent = retrieved.hits, retrieved.intent
-                st.caption("🧭 已按分析模式作答（允许有据推断）" if intent == "analytical" else "📎 提取模式 · 严格摘抄")
-                status = st.status("💭 思考中…", expanded=True)
-                with status:
-                    reasoning_ph = st.empty()
-                    reasoning_ph.caption("连接模型中…")
-                answer_ph = st.empty()
+    hits, full, reasoning, intent = None, None, "", "extractive"
+    with chat_col.chat_message("assistant", avatar="🤖"):
+        try:
+            retrieved = pipeline.retrieve(prompt, top_k=4, paper_id=scope)
+            hits, intent = retrieved.hits, retrieved.intent
+            st.caption("🧭 已按分析模式作答（允许有据推断）" if intent == "analytical" else "📎 提取模式 · 严格摘抄")
+            status = st.status("💭 思考中…", expanded=True)
+            with status:
+                reasoning_ph = st.empty()
+                reasoning_ph.caption("连接模型中…")
+            answer_ph = st.empty()
 
-                t0 = time.time()
-                rendered_len = 0
-                for kind, delta in pipeline.answer_stream(prompt, hits, intent=intent):
-                    if kind == "reasoning":
-                        reasoning += delta
-                        if len(reasoning) - rendered_len >= 24:
-                            reasoning_ph.markdown(reasoning)
-                            rendered_len = len(reasoning)
-                    else:
-                        if full is None:
-                            reasoning_ph.markdown(reasoning)
-                            secs = max(1, round(time.time() - t0))
-                            status.update(label=f"💭 已深度思考 {secs} 秒", state="complete", expanded=False)
-                        full = (full or "") + delta
-                        answer_ph.markdown(full)
-                if full is None:
-                    status.update(label="💭 模型未返回内容", state="complete", expanded=True)
-            except Exception as e:
-                st.error(f"调用失败：{type(e).__name__}: {str(e)[:300]}")
-            if full:
-                answer_ph.markdown(full)  # 引用预览通过下方 📍 按钮页内唤起，避免新标签跳转
-                with st.expander("📎 引用来源（点击 📍 在右侧预览原文）", expanded=True):
-                    for si, c in enumerate(hits):
-                        cc1, cc2 = st.columns([5, 1])
-                        cc1.markdown(f"**[《{c['title']}》 第{c['page']}页 / 片段{c['chunk_id']}]**")
-                        cc1.text(c["text"][:300])
-                        if cc2.button("📍", key=f"locnew::{si}", help="定位到原文"):
-                            st.session_state.preview = {"paper_id": c["paper_id"], "page": c["page"], "title": c["title"]}
-                            st.rerun()
-                st.session_state.messages.append(
-                    {
-                        "role": "assistant", "content": full, "sources": hits,
-                        "reasoning": reasoning or None, "intent": intent,
-                    }
-                )
-                _persist()
-                st.rerun()  # 重绘一次，让侧边栏「结果导出」立即包含本轮问答
+            t0 = time.time()
+            rendered_len = 0
+            for kind, delta in pipeline.answer_stream(prompt, hits, intent=intent):
+                if kind == "reasoning":
+                    reasoning += delta
+                    if len(reasoning) - rendered_len >= 24:
+                        reasoning_ph.markdown(reasoning)
+                        rendered_len = len(reasoning)
+                else:
+                    if full is None:
+                        reasoning_ph.markdown(reasoning)
+                        secs = max(1, round(time.time() - t0))
+                        status.update(label=f"💭 已深度思考 {secs} 秒", state="complete", expanded=False)
+                    full = (full or "") + delta
+                    answer_ph.markdown(full)
+            if full is None:
+                status.update(label="💭 模型未返回内容", state="complete", expanded=True)
+        except Exception as e:
+            st.error(f"调用失败：{type(e).__name__}: {str(e)[:300]}")
+        if full:
+            answer_ph.markdown(full)  # 引用预览通过下方 📍 按钮页内唤起，避免新标签跳转
+            _render_citation_cards(hits, full, key_prefix="new", expanded=True)
+            st.session_state.messages.append(
+                {
+                    "role": "assistant", "content": full, "sources": hits,
+                    "reasoning": reasoning or None, "intent": intent,
+                }
+            )
+            _persist()
